@@ -6,12 +6,59 @@ ou paradas para alinhar. Só reagrupa quando o último robô vê a passagem atr�
 O controle circular original permanece inalterado.
 """
 import random
+from itertools import combinations
 import numpy as np
 from coppeliasim_zmqremoteapi_client import RemoteAPIClient
 from Robot import Robot
 import Parameters as P
 
 NUM_ROBOTS = 10
+
+
+def circular_passage_fit(robots, walls, origin, forward, exit_progress):
+    """Verifica a faixa ocupada pelos robôs ainda não liberados da passagem.
+
+    Projeta paredes e centros no eixo transversal congelado na detecção.
+    A espessura das paredes usa a mesma aproximação por segmentos do projeto.
+    Se as projeções das paredes se sobrepõem, não se afirma que o grupo cabe.
+    """
+    lateral = np.array([-forward[1], forward[0]])
+    pending = [r for r in robots if float(np.dot(
+        r.position - origin, forward)) < exit_progress]
+    if not pending:
+        return None
+    coords = [float(np.dot(r.position - origin, lateral)) for r in pending]
+    low, high = min(coords), max(coords)
+    padding = (P.ROBOT_RADIUS + P.GROUP_PASSAGE_SIDE_CLEARANCE
+               + P.GROUP_PASSAGE_EXPANSION_MARGIN)
+    occupied = high - low + 2.0 * P.ROBOT_RADIUS
+    required = high - low + 2.0 * padding
+    intervals = []
+    for wall in walls:
+        ends = [float(np.dot(wall[k] - origin, lateral)) for k in ('a', 'b')]
+        half = 0.5 * wall['thickness']
+        intervals.append((min(ends) - half, max(ends) + half))
+    intervals.sort(key=lambda x: (x[0] + x[1]) / 2.0)
+    left, right = intervals[0][1], intervals[1][0]
+    projected_width = right - left
+    center_error = (low + high - left - right) / 2.0
+    fits = (projected_width > 0.0
+            and low - padding >= left - 1e-9
+            and high + padding <= right + 1e-9)
+    return dict(fits=fits, occupied=occupied, required=required,
+                projected_width=projected_width, center_error=center_error)
+
+
+def find_passage(leader, goal):
+    """Prioriza a detecção já validada; amplia apenas o limite de largura.
+
+    O alcance, o campo de visão e a geometria originais não mudam.
+    """
+    pair = leader.detect_passage_with_lanes(goal, return_pair=True)
+    if pair is None:
+        pair = leader.detect_passage_with_lanes(
+            goal, return_pair=True, max_width=float('inf'))
+    return pair
 
 
 def main():
@@ -26,8 +73,11 @@ def main():
 
     try:
         goal_paths = [sim.getObject(f'/Goal{i}') for i in range(1, 5)]
-        obstacle_paths = ([sim.getObject(f'/Cuboid{i}') for i in range(1, 13)]
-                          + [sim.getObject('/Cylinder1')])
+        # Cena com os dois muros informados; mantenha os nomes da sua cena.
+        obstacle_paths = [
+            *[sim.getObject(f'/Cuboid{i}') for i in range(1, 13)],
+            sim.getObject('/Cylinder1')
+        ]
         obstacle_cache = Robot.create_obstacle_cache(sim, obstacle_paths)
         created_epucks = Robot.create_epucks(sim, NUM_ROBOTS, obstacle_cache)
 
@@ -55,6 +105,7 @@ def main():
         rect_plan = None
         rect_lateral = None
         rect_center_offset = None
+        rect_last_log = None
         state = 'FORM_GROUP'
         state_since = sim.getSimulationTime()
         stable_since = None
@@ -68,6 +119,8 @@ def main():
         passage_walls_fixed = None
         passage_lookback_radius = None
         crossed_robots = set()
+        circular_monitor = False
+        circular_last_log = None
 
         def last_robot_sees_passage_behind():
             """Último em avanço: já saiu e vê o par de paredes atrás de si."""
@@ -81,6 +134,8 @@ def main():
 
         def change_state(new_state, now):
             nonlocal state, state_since, stable_since
+            if new_state != state:
+                print(f"[{now:.2f}s] {state} -> {new_state}")
             state = new_state
             state_since = now
             stable_since = None
@@ -92,7 +147,9 @@ def main():
         def next_goal(now):
             nonlocal goal_index, goal, leader, line_order
             nonlocal passage_armed, passage_clear_since, crossed_robots
-            nonlocal rect_plan
+            nonlocal rect_plan, circular_monitor, circular_last_log
+            circular_monitor = False
+            circular_last_log = None
             stop_all()
             goal_index += 1
             if goal_index >= len(goal_paths):
@@ -116,7 +173,7 @@ def main():
 
             if not passage_armed and state in ('MOVE_GROUP', 'REFORM_GROUP'):
                 # Rearmar ao deixar de enxergar a passagem, sem temporizador.
-                if not leader.detect_passage_with_lanes(goal):
+                if find_passage(leader, goal) is None:
                     passage_armed = True
                     passage_clear_since = None
 
@@ -162,11 +219,25 @@ def main():
                         break
                     continue
 
-                # A detecção continua igual, mas agora também guarda o par de
-                # paredes para identificar a saída de CADA agente.
-                passage_walls = (leader.detect_passage_with_lanes(
-                    goal, return_pair=True) if passage_armed else None)
-                if passage_walls is not None:
+                # A detecção original tem prioridade. O filtro nominal não
+                # substitui a avaliação da largura ocupada pelo grupo.
+                # Se o círculo coube, continuar a verificar o mesmo par mesmo
+                # quando os muros saírem do campo de visão dianteiro do líder.
+                was_monitoring = circular_monitor
+                if circular_monitor:
+                    if all(float(np.dot(r.position - passage_origin,
+                                        passage_forward)) >= passage_exit_progress
+                           for r in robots):
+                        circular_monitor = False
+                        circular_last_log = None
+                        passage_walls = None
+                        print(f"[CIRCULAR {now:.1f}s] passagem liberada pelo grupo")
+                    else:
+                        passage_walls = passage_walls_fixed
+                else:
+                    passage_walls = (find_passage(leader, goal)
+                                     if passage_armed else None)
+                if passage_walls is not None and not was_monitoring:
                     passage_origin = leader.position.copy()
                     passage_forward = Robot.forward_direction(leader, goal)
                     lateral = np.array([-passage_forward[1], passage_forward[0]])
@@ -202,6 +273,34 @@ def main():
                     free_width = (Robot.segment_to_segment_distance(
                         wall_1['a'], wall_1['b'], wall_2['a'], wall_2['b'])
                         - 0.5 * (wall_1['thickness'] + wall_2['thickness']))
+                if passage_walls is not None:
+                    fit = circular_passage_fit(
+                        robots, passage_walls, passage_origin,
+                        passage_forward, passage_exit_progress)
+                    if fit is None:
+                        circular_monitor = False
+                        circular_last_log = None
+                        passage_walls = None
+                    else:
+                        if (circular_last_log is None or not fit['fits']
+                                or now - circular_last_log >= P.GROUP_PASSAGE_LOG_INTERVAL):
+                            decision = ('MANTER CIRCULAR' if fit['fits']
+                                        else 'RECONFIGURAR')
+                            print(f"[DECISAO {now:.1f}s] abertura={free_width:.3f} m | "
+                                  f"ocupada={fit['occupied']:.3f} m | "
+                                  f"necessaria={fit['required']:.3f} m | "
+                                  f"vao transversal={fit['projected_width']:.3f} m | "
+                                  f"desalinhamento={abs(fit['center_error']):.3f} m | "
+                                  f"{decision}")
+                            circular_last_log = now
+                        circular_monitor = fit['fits']
+                        if circular_monitor:
+                            # NÃO desarma: se o grupo expandir, reconfigura.
+                            passage_walls = None
+                        else:
+                            circular_last_log = None
+
+                if passage_walls is not None:
                     # O último deve enxergar as DUAS paredes olhando para trás,
                     # mesmo que a abertura comporte várias colunas.
                     passage_lookback_radius = max(
@@ -215,10 +314,11 @@ def main():
                                 / P.RECT_LANE_DISTANCE)))
 
                     if lane_count >= 2:
-                        # NOVO: retângulo com colunas paralelas, sem modificar
-                        # a fila única nem o agrupamento circular existentes.
-                        ordered = sorted(robots, key=lambda r: np.linalg.norm(
-                            r.position - goal))
+                        # Ordenar pela projeção no eixo da passagem, não
+                        # pela distância euclidiana até o Goal.
+                        ordered = sorted(robots, key=lambda r: float(np.dot(
+                            r.position - passage_origin, passage_forward)),
+                            reverse=True)
                         leader = ordered[0]
                         rect_lateral = lateral.copy()
                         rect_center_offset = sum(middle_offsets) / 2.0
@@ -226,29 +326,34 @@ def main():
                                    * P.RECT_LANE_DISTANCE
                                    for lane in range(lane_count)]
                         rect_plan = {}
-                        prev_in_lane = {}
                         for row in range((len(ordered) + lane_count - 1) // lane_count):
                             members = ordered[row * lane_count:(row + 1) * lane_count]
-                            # Associação lateral pela proximidade, evitando
-                            # cruzar robôs apenas para obter colunas exatas.
-                            available = list(range(lane_count))
-                            for robot in members:
-                                lateral_pos = float(np.dot(
-                                    robot.position - passage_origin, rect_lateral))
-                                lane = min(available, key=lambda j: abs(
-                                    lateral_pos - (rect_center_offset + offsets[j])))
-                                available.remove(lane)
-                                start_point = (passage_origin
-                                               - row * P.RECT_ROW_DISTANCE * passage_forward
-                                               + (rect_center_offset + offsets[lane])
-                                               * rect_lateral)
+                            # A ordem lateral é preservada dentro de cada linha.
+                            members.sort(key=lambda r: float(np.dot(
+                                r.position - passage_origin, rect_lateral)))
+                            positions = [float(np.dot(r.position - passage_origin,
+                                                       rect_lateral))
+                                         for r in members]
+                            # Se a última linha estiver incompleta, centralizar
+                            # seus robôs; desempatar pelo menor deslocamento.
+                            lanes = min(
+                                combinations(range(lane_count), len(members)),
+                                key=lambda ids: (
+                                    round(sum(offsets[j] ** 2 for j in ids), 12),
+                                    sum((pos - rect_center_offset - offsets[j]) ** 2
+                                        for pos, j in zip(positions, ids))))
+                            for robot, lane in zip(members, lanes):
                                 rect_plan[robot] = {
-                                    'row': row, 'lane': lane,
+                                    'row': row,
+                                    'lane': lane,
                                     'offset': offsets[lane],
-                                    'front': prev_in_lane.get(lane),
-                                    'start': start_point,
                                 }
-                                prev_in_lane[lane] = robot
+                        rect_last_log = None
+                        print(f"[PASSAGEM] largura={free_width:.3f} m | "
+                              f"colunas={lane_count}")
+                        row_sizes = [sum(info['row'] == row for info in rect_plan.values())
+                                     for row in range((len(robots) + lane_count - 1) // lane_count)]
+                        print(f"[RETANGULO] robôs por linha: {row_sizes}")
                         crossed_robots.clear()
                         # Não interrompe o movimento para montar o retângulo.
                         passage_armed = False
@@ -288,27 +393,35 @@ def main():
                     change_state('REFORM_GROUP', now)
                     continue
 
-                # Todos seguem continuamente em colunas, inclusive os que
-                # já saíram: não parar/reagrupar ninguém dentro da travessia.
+                # Estrutura virtual móvel: todos compartilham a MESMA
+                # referência longitudinal, estimada a partir do grupo real.
+                # Não integra uma referência que poderia fugir dos robôs.
+                progresses = {r: float(np.dot(r.position - passage_origin,
+                                              passage_forward))
+                              for r in rect_plan}
+                reference = float(np.mean([
+                    progresses[r] + info['row'] * P.RECT_ROW_DISTANCE
+                    for r, info in rect_plan.items()
+                ]))
+                lateral_errors = []
+                longitudinal_errors = []
                 for robot, info in rect_plan.items():
-                    progress = float(np.dot(
-                        robot.position - passage_origin, passage_forward))
-                    front_robot = info['front']
-                    if front_robot is None:
-                        reference_progress = progress + P.RECT_FORM_LOOKAHEAD
-                    else:
-                        front_progress = float(np.dot(
-                            front_robot.position - passage_origin, passage_forward))
-                        # A referência de avanço nunca fica atrás do robô,
-                        # mesmo quando o da frente já saiu do corredor.
-                        reference_progress = max(
-                            front_progress - P.RECT_ROW_DISTANCE,
-                            progress + P.RECT_FORM_LOOKAHEAD)
+                    reference_progress = reference - info['row'] * P.RECT_ROW_DISTANCE
                     point = (passage_origin
                              + reference_progress * passage_forward
                              + (rect_center_offset + info['offset']) * rect_lateral)
+                    error = point - robot.position
+                    lateral_errors.append(abs(float(np.dot(error, rect_lateral))))
+                    longitudinal_errors.append(abs(float(np.dot(error, passage_forward))))
                     robot.run(robots, mode='rectangle', rectangle_target=point,
-                              rectangle_front=(front_robot is None))
+                              rectangle_forward=passage_forward)
+
+                # Métricas apenas de diagnóstico: não atrasam a travessia.
+                if rect_last_log is None or now - rect_last_log >= 2.0:
+                    rect_last_log = now
+                    print(f"[RETANGULO {now:.1f}s] "
+                          f"erro lateral medio={100*np.mean(lateral_errors):.1f} cm | "
+                          f"erro longitudinal medio={100*np.mean(longitudinal_errors):.1f} cm")
                 continue
 
             if state == 'MOVE_LINE':

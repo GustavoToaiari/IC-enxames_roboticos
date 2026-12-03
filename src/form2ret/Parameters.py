@@ -132,8 +132,21 @@ RECT_SIDE_CLEARANCE = 0.08
 # Distância entre centros de robôs vizinhos na largura e no comprimento.
 RECT_LANE_DISTANCE = 0.18
 RECT_ROW_DISTANCE = 0.18
-# Não reconfigurar o grupo quando a abertura já comporta o disco original.
+# Controle da estrutura móvel (somente MOVE_RECT).
+RECT_CRUISE_SPEED = 0.12       # m/s, avanço coletivo nominal
+RECT_MIN_FORWARD_SPEED = 0.025  # m/s, robô adiantado desacelera
+RECT_MAX_SPEED = 0.26          # m/s, limite de recuperação
+RECT_LONG_GAIN = 1.2          # 1/s, correção longitudinal
+RECT_LAT_GAIN = 1.5           # 1/s, correção lateral
+RECT_MAX_LATERAL_SPEED = 0.18 # m/s
+RECT_FORCE_VELOCITY_SCALE = 0.25  # conversão de força virtual para m/s
+RECT_REP_RANGE = 0.12         # m, repulsão exclusiva do retângulo
+# Limite nominal do detector original (primeira tentativa). Não decide a formação.
 RECT_PASSAGE_MAX_WIDTH = 2.0 * (GROUP_RADIUS + ROBOT_RADIUS)
+# Margens por lado para manter o círculo: folga física e reserva de expansão.
+GROUP_PASSAGE_SIDE_CLEARANCE = 0.08
+GROUP_PASSAGE_EXPANSION_MARGIN = 0.03
+GROUP_PASSAGE_LOG_INTERVAL = 2.0
 # Aberturas maiores requerem ver as duas paredes mais afastadas.
 # Não alteram a visão nem a detecção de corredores da fila original.
 RECT_LEADER_VISION_RADIUS = 0.85
@@ -156,7 +169,7 @@ V_MIN_LEADER_PASSAGE_REFORM = 0.035  # após liberar espaço, com seguidores já
 V_MAX_LEADER_PASSAGE_REFORM = 0.12
 
 # Detecção de passagem (original)
-LEADER_VISION_RADIUS = 0.6
+LEADER_VISION_RADIUS = 0.9
 MIN_PASSAGE_WIDTH = 0.7
 LEADER_FOV_ANGLE = math.radians(120)
 

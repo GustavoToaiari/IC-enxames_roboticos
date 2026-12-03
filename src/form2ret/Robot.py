@@ -284,23 +284,35 @@ class Robot:
         self.repulsive_r2r(robots)
         self.force = Robot.limit_force(self.force, F_GROUP_TOTAL_MAX)
 
-    def rectangle_force(self, robots, target_position):
-        """Acompanha referência de uma coluna retangular sem alterar line_force().
-
-        O alvo se move com a coluna; os desvios naturais são acomodados por
-        separação, desvio de obstáculos e pela tolerância da pré-formação.
-        """
+    def rectangle_force(self, robots, target_position, forward):
+        """Campo de velocidade para acompanhar um slot de um retângulo móvel."""
         point = np.asarray(target_position, dtype=float)
+        forward = Robot.unit(forward)
+        lateral = np.array([-forward[1], forward[0]])
         error = point - self.position
         self.max_error = float(np.linalg.norm(error))
-        self.force = K_LINE * error
+
+        # Feedforward comum + correções independentes dos dois eixos.
+        # Quem está adiantado desacelera; quem está atrasado recupera.
+        v_forward = float(np.clip(
+            RECT_CRUISE_SPEED + RECT_LONG_GAIN * np.dot(error, forward),
+            RECT_MIN_FORWARD_SPEED, RECT_MAX_SPEED))
+        v_lateral = float(np.clip(
+            RECT_LAT_GAIN * np.dot(error, lateral),
+            -RECT_MAX_LATERAL_SPEED, RECT_MAX_LATERAL_SPEED))
+        desired_velocity = v_forward * forward + v_lateral * lateral
+        self.force = desired_velocity / RECT_FORCE_VELOCITY_SCALE
+
+        # Preservar separação, desvio e freio preventivo do controlador.
         separation = self.separation_force(
             robots, LINE_REPULSION_DISTANCE,
             K_LINE_SEPARATION, F_LINE_SEPARATION_MAX)
         self.force = Robot.limit_force(self.force + separation, F_GROUP_TOTAL_MAX)
+        # Alcance exclusivo do retângulo: não repelir desnecessariamente
+        # uma coluna que já está dentro da margem lateral planejada.
         rep = self.repulsive_force(repulsion_scale=REP_SCALE_FOLLOWER,
-                                   rep_range=REP_RANGE_LINE)
-        self.tangential_avoidance_force(point, rep)
+                                   rep_range=RECT_REP_RANGE)
+        self.tangential_avoidance_force(point + RECT_FORM_LOOKAHEAD * forward, rep)
         self.repulsive_r2r(robots)
         self.force = Robot.limit_force(self.force, F_GROUP_TOTAL_MAX)
 
@@ -309,7 +321,8 @@ class Robot:
             moving=False, reforming=False, safety_robots=None,
             line_exit_target=None, passage_guard=None,
             passage_phase=None, passage_reforming=False,
-            rectangle_target=None, rectangle_front=False):
+            rectangle_target=None, rectangle_front=False,
+            rectangle_forward=None):
         # As posições são atualizadas juntas, uma única vez no main.
         if mode == "stop":
             self.stop_robot()
@@ -410,17 +423,15 @@ class Robot:
             )
             return False
         if mode == "rectangle":
-            if rectangle_target is None:
+            if rectangle_target is None or rectangle_forward is None:
                 self.stop_robot()
                 return False
-            self.rectangle_force(robots, rectangle_target)
-            if rectangle_front:
-                v_min, v_max = V_MIN_LEADER_CROSSING, V_MAX_LEADER_CROSSING
-            else:
-                v_min, v_max = V_MIN_LINE, V_MAX_LINE
-            speed = self.calculate_linear_speed(
-                self.max_error, v_min, v_max, LINE_ERROR_MIN, LINE_ERROR_MAX)
-            self.set_wheel_speeds(speed, allow_reverse=not rectangle_front)
+            self.rectangle_force(robots, rectangle_target, rectangle_forward)
+            speed = min(RECT_MAX_SPEED,
+                        RECT_FORCE_VELOCITY_SCALE * np.linalg.norm(self.force))
+            # Todos os chassis procuram apontar para a direção do movimento.
+            # O freio preventivo e a saturação das rodas continuam ativos.
+            self.set_wheel_speeds(speed, allow_reverse=False)
             return False
         if mode == "line":
             self.line_force(robots, static=static_line,
@@ -1143,12 +1154,15 @@ class Robot:
         return None if return_pair else False
 
 
-    def detect_passage_with_lanes(self, target_position, return_pair=False):
+    def detect_passage_with_lanes(self, target_position, return_pair=False,
+                                  max_width=None):
         """Mantém a detecção ORIGINAL e acrescenta somente aberturas maiores.
 
         O alcance angular/espacial expandido serve apenas para o caso de
         múltiplas colunas. Para a fila original, a função anterior manda.
         """
+        if max_width is None:
+            max_width = RECT_PASSAGE_MAX_WIDTH
         pair = self.detect_narrow_passage(target_position, return_pair=True)
         if pair is not None:
             return pair if return_pair else True
@@ -1179,7 +1193,7 @@ class Robot:
                 gap = (Robot.segment_to_segment_distance(
                     wall_1['a'], wall_1['b'], wall_2['a'], wall_2['b'])
                     - (wall_1['thickness'] + wall_2['thickness']) / 2.0)
-                if MIN_PASSAGE_WIDTH <= gap < RECT_PASSAGE_MAX_WIDTH:
+                if MIN_PASSAGE_WIDTH <= gap < max_width:
                     return (wall_1, wall_2) if return_pair else True
         return None if return_pair else False
 
